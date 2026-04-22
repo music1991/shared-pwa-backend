@@ -3,6 +3,13 @@ import { AppError } from '../../utils/AppError.js';
 import {
   getSubscriptionsByUserIdRepository,
   getAllSubscriptionsRepository,
+  createNotificationLogRepository,
+  createNotificationRecipientsRepository,
+  getNotificationsByUserIdRepository,
+  markNotificationAsReadRepository,
+  getRecipientUserIdsBySubscriptionsRepository,
+  markNotificationAsSentRepository,
+  markNotificationAsFailedRepository,
 } from './notification.repository.js';
 
 export const sendNotificationService = async (payload, createdBy) => {
@@ -18,7 +25,6 @@ export const sendNotificationService = async (payload, createdBy) => {
     throw new AppError('Title y body son obligatorios', 400);
   }
 
-  // 🚨 Validación de destino
   const optionsUsed = [
     sendToAll,
     !!targetUserId,
@@ -34,18 +40,11 @@ export const sendNotificationService = async (payload, createdBy) => {
 
   let subscriptions = [];
 
-  // 🔹 Caso 1: todos
   if (sendToAll) {
     subscriptions = await getAllSubscriptionsRepository();
-  }
-
-  // 🔹 Caso 2: un usuario
-  else if (targetUserId) {
+  } else if (targetUserId) {
     subscriptions = await getSubscriptionsByUserIdRepository(targetUserId);
-  }
-
-  // 🔹 Caso 3: varios usuarios
-  else if (Array.isArray(targetUserIds)) {
+  } else if (Array.isArray(targetUserIds)) {
     for (const userId of targetUserIds) {
       const subs = await getSubscriptionsByUserIdRepository(userId);
       subscriptions.push(...subs);
@@ -53,11 +52,26 @@ export const sendNotificationService = async (payload, createdBy) => {
   }
 
   if (!subscriptions.length) {
-    throw new AppError(
-      'No hay suscripciones push disponibles para el destino',
-      404
-    );
+    throw new AppError('No hay suscripciones push disponibles para el destino', 404);
   }
+
+  const notificationLog = await createNotificationLogRepository({
+    title,
+    body,
+    targetUserId: sendToAll ? null : targetUserId ?? null,
+    createdBy,
+    sendToAll,
+  });
+
+  const recipientUserIds =
+    sendToAll || Array.isArray(targetUserIds)
+      ? await getRecipientUserIdsBySubscriptionsRepository(subscriptions)
+      : [targetUserId];
+
+  await createNotificationRecipientsRepository({
+    notificationId: notificationLog.id,
+    userIds: recipientUserIds.filter(Boolean),
+  });
 
   const pushPayload = JSON.stringify({
     title,
@@ -80,22 +94,48 @@ export const sendNotificationService = async (payload, createdBy) => {
         pushPayload
       );
 
-      successCount++;
+      successCount += 1;
     } catch (error) {
-      failCount++;
- 
-  console.error('❌ Push send error');
-  console.error('statusCode:', error?.statusCode);
-  console.error('body:', error?.body);
-  console.error('message:', error?.message);
-  console.error('headers:', error?.headers);
+      failCount += 1;
+
+      console.error('❌ Push send error');
+      console.error('statusCode:', error?.statusCode);
+      console.error('body:', error?.body);
+      console.error('message:', error?.message);
     }
   }
 
+  if (successCount > 0) {
+    await markNotificationAsSentRepository(notificationLog.id, {
+      successCount,
+      failCount,
+    });
+  } else {
+    await markNotificationAsFailedRepository(notificationLog.id, {
+      successCount,
+      failCount,
+    });
+  }
+
   return {
+    notificationId: notificationLog.id,
     successCount,
     failCount,
     total: subscriptions.length,
     mode: 'real-push',
   };
+};
+
+export const getMyNotificationsService = async (userId) => {
+  return getNotificationsByUserIdRepository(userId);
+};
+
+export const markMyNotificationAsReadService = async (notificationId, userId) => {
+  const result = await markNotificationAsReadRepository(notificationId, userId);
+
+  if (!result) {
+    throw new AppError('Notificación no encontrada', 404);
+  }
+
+  return result;
 };
